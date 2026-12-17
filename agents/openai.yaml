@@ -1,0 +1,4 @@
+interface:
+  display_name: "舞台大屏模拟器"
+  short_description: "从场地图和上屏稿生成可选座的离线三维模拟器，复用场地快速换稿"
+  default_prompt: "用 $stage-simulator 根据这个项目的场地资料和上屏画面搭建或更新离线模拟器。"
