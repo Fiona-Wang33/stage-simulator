@@ -49,7 +49,8 @@ function coord(u,v){
 const outline=document.createElement('canvas');outline.width=Math.min(1584,Math.round(1200*width/height));outline.height=Math.round(outline.width*height/width);
 {const c=outline.getContext('2d'),g=screen.geometry,uv=g.attributes.uv.array,idx=g.index.array;
  c.beginPath();for(let i=0;i<idx.length;i+=3){for(let j=0;j<3;j++){let p=2*idx[i+j];c[j?'lineTo':'moveTo'](uv[p]*outline.width,(1-uv[p+1])*outline.height)}c.closePath()}c.fillStyle='white';c.fill()}
-function paint(){
+function paint(){drawTexture();draw()}
+function drawTexture(){
  const w=tex.width,h=tex.height;
  tc.fillStyle='#090909';tc.fillRect(0,0,w,h);if(artwork)tc.drawImage(artwork,0,0,w,h);
  if($('typeOn').checked&&$('message').value){
@@ -59,7 +60,7 @@ function paint(){
   tc.fillText(text,probe[0]*w,probe[1]*h+(m.actualBoundingBoxAscent-m.actualBoundingBoxDescent)/2);
  }
  if($('safe').checked){tc.fillStyle='#7de4c4';for(const sign of [-1,1])tc.fillRect(w*(.5+sign*safeSpan)-1,0,3,h)}
- texture.needsUpdate=true;draw();
+ texture.needsUpdate=true;
 }
 function drawFlat(){
  flat.width=outline.width;flat.height=outline.height;const c=flat.getContext('2d'),w=flat.width,h=flat.height;
@@ -99,13 +100,179 @@ function obstruction(){
  }}
  g.putImageData(im,0,0);
 }
-function setArt(src,name,id){
- const token=++generation,im=new Image();im.onload=()=>{if(token!==generation)return;artwork=im;selected=id;$('artName').textContent=name+'　'+im.width+' × '+im.height+(Math.abs(im.width/im.height*height/width-1)>.005?'　比例与画布不同，按全屏缩放':'');
- document.querySelectorAll('#shots button').forEach(b=>b.classList.toggle('active',b.dataset.id===id));paint()};
- im.onerror=()=>{$('artName').textContent='图片读取失败，请重新选择'};im.src=src;
+const originals=D.order.map((name,i)=>({name,src:art[name],id:'base-'+i,local:false}));
+let library=originals.slice(),active=null,localId=0,job=null,loading=false;
+const chosen=new Set(),natural=new Intl.Collator('zh-CN',{numeric:true,sensitivity:'base'});
+const checkedItems=()=>library.filter(it=>chosen.has(it.id));
+const modal=$('batchDialog');
+function showTask(kind,title,text,total=0){
+ job={kind,cancelled:false};drag=null;
+ $('taskTitle').textContent=title;$('taskText').textContent=text;
+ $('taskBar').hidden=!total;$('taskBar').max=total||1;$('taskBar').value=0;
+ $('applyClear').hidden=kind!=='clear';$('cancelTask').disabled=false;$('cancelTask').textContent='取消';
+ modal.showModal();
 }
-for(let n of D.order){const b=document.createElement('button');b.textContent=n;b.dataset.id=n;b.onclick=()=>setArt(art[n],n,n);$('shots').append(b)}
-$('file').onchange=e=>{const f=e.target.files[0];if(f){const reader=new FileReader();reader.onload=()=>setArt(reader.result,f.name,'local');reader.readAsDataURL(f)}};
+function endTask(){modal.close();job=null;updateActions()}
+function cancel(){
+ if(!job)return;
+ if(job.kind==='clear'){endTask();return}
+ job.cancelled=true;$('cancelTask').disabled=true;$('taskText').textContent='正在取消…';
+}
+modal.oncancel=e=>{e.preventDefault();cancel()};$('cancelTask').onclick=cancel;
+function updateActions(){
+ const n=library.length,k=chosen.size;
+ $('counter').textContent=k+' / '+n;
+ $('checkAll').textContent=k&&k===n?'取消全选':'全选';
+ $('checkAll').disabled=!n;$('checkImports').disabled=!library.some(it=>it.local);
+ $('restore').hidden=originals.every(it=>library.includes(it));
+ $('clearShots').disabled=!k||loading;$('clearShots').textContent=k===n&&n?'清除全部':'清除选中';
+ $('pdf').textContent=n?'导出'+(k?'选中':'全部')+' PDF · '+(k||n)+' 页':'导出 PDF';
+ $('pdf').disabled=!n||!!job||loading;$('save').disabled=loading||!!job;
+ $('importBtn').disabled=loading||!!job;
+ for(const node of $('shots').children){
+  node.classList.toggle('current',node.dataset.id===active?.id);
+  node.querySelector('input').checked=chosen.has(node.dataset.id);
+  node.querySelector('button').setAttribute('aria-pressed',node.dataset.id===active?.id?'true':'false');
+ }
+}
+function listImages(){
+ const nodes=document.createDocumentFragment();
+ for(const it of library){
+  const chip=document.createElement('div'),box=document.createElement('input'),label=document.createElement('label'),button=document.createElement('button');
+  chip.className='shot';chip.dataset.id=it.id;box.type='checkbox';box.setAttribute('aria-label','选择 '+it.name);
+  box.onchange=()=>{if(box.checked)chosen.add(it.id);else chosen.delete(it.id);updateActions()};
+  label.append(box);button.textContent=it.name;button.dataset.id=it.id;button.title=(it.local?'导入 · ':'内置 · ')+it.name;
+  button.onclick=()=>preview(it);chip.append(label,button);nodes.append(chip);
+ }
+ $('shots').replaceChildren(nodes);updateActions();
+}
+function selectItems(items){
+ chosen.clear();for(const it of items)chosen.add(it.id);
+ updateActions();
+}
+$('checkAll').onclick=()=>selectItems(chosen.size===library.length?[]:library);
+$('checkImports').onclick=()=>selectItems(library.filter(it=>it.local));
+function decodeShot(it){
+ return new Promise((resolve,reject)=>{
+  const im=new Image();im.onload=()=>resolve(im);im.onerror=()=>reject(new Error('无法打开 '+it.name));im.src=it.src;
+ });
+}
+async function preview(it){
+ const token=++generation;
+ if(!it){active=null;artwork=null;selected='空白';loading=false;$('artName').textContent='暂无画面，可批量导入或拖入图片';updateActions();paint();return}
+ loading=true;updateActions();
+ try{
+  const im=await decodeShot(it);if(token!==generation)return;
+  active=it;artwork=im;selected=it.name;
+  $('artName').textContent=(it.local?'导入 · ':'内置 · ')+it.name+'　'+im.width+' × '+im.height+(Math.abs(im.width/im.height*height/width-1)>.005?'　比例不同，按全屏缩放':'');
+  paint();
+ }catch(err){if(token===generation)$('notice').textContent=err.message}
+ finally{if(token===generation){loading=false;updateActions();const chip=$('shots').querySelector('.current');if(chip)$('shots').scrollTop=chip.offsetTop-$('shots').firstElementChild.offsetTop}}
+}
+$('clearShots').onclick=()=>{
+ if(!chosen.size||loading||job)return;
+ showTask('clear','清除选中的 '+chosen.size+' 张画面？','只从当前页面移除，不删除本地原图。内置画面可恢复，导入的图片需要重新选择。');
+};
+$('applyClear').onclick=async()=>{
+ if(job?.kind!=='clear')return;
+ const removed=checkedItems(),idx=library.indexOf(active),next=library.filter(it=>!chosen.has(it.id));
+ const replace=!next.includes(active);library=next;chosen.clear();
+ endTask();listImages();
+ if(replace)await preview(library[Math.max(0,Math.min(idx,library.length-1))]);
+ for(const it of removed)if(it.local)URL.revokeObjectURL(it.src);
+ $('notice').textContent='已清除 '+removed.length+' 张画面';
+};
+$('restore').onclick=()=>{library=[...originals,...library.filter(it=>it.local)];listImages();if(!active)preview(library[0]);$('notice').textContent='已恢复内置画面'};
+$('importBtn').onclick=()=>$('file').click();
+$('file').onchange=e=>{const files=Array.from(e.target.files);e.target.value='';importImages(files)};
+for(const event of ['dragenter','dragover','dragleave','drop'])document.addEventListener(event,e=>{
+ if(!e.dataTransfer.types.includes('Files'))return;
+ e.preventDefault();$('library').classList.toggle('dragging',event==='dragenter'||event==='dragover');
+ if(event==='drop')importImages(Array.from(e.dataTransfer.files));
+});
+async function importImages(files){
+ if(!files.length||job||loading)return;
+ files.sort((a,b)=>natural.compare(a.name,b.name));
+ const added=[],bad=[],used=new Set(library.map(it=>it.name));
+ showTask('import','批量导入图片','准备读取图片…',files.length);
+ for(const file of files){
+  if(job.cancelled)break;
+  $('taskText').textContent=file.name;
+  let name=file.name,i=1;while(used.has(name))name=file.name+' ('+(++i)+')';
+  const it={id:'upload-'+(++localId),src:URL.createObjectURL(file),name,local:true};
+  try{
+   if(!file.type.startsWith('image/')&&!/\.(png|jpe?g|webp|avif|bmp|gif)$/i.test(file.name))throw Error();
+   const im=await decodeShot(it);if(!im.naturalWidth||!im.naturalHeight)throw Error();
+   used.add(name);added.push(it);
+  }catch{URL.revokeObjectURL(it.src);bad.push(file.name)}
+  $('taskBar').value++;
+ }
+ if(job.cancelled){for(const it of added)URL.revokeObjectURL(it.src);endTask();$('notice').textContent='已取消导入';return}
+ if(added.length){
+  library.push(...added);selectItems(added);listImages();
+  if(!active)$('typeOn').checked=false;
+  await preview(added[0]);
+ }
+ endTask();
+ $('notice').textContent='已导入 '+added.length+' 张'+(bad.length?'，跳过 '+bad.length+' 张无法读取的文件（'+bad.slice(0,3).join('、')+'）':'');
+}
+// JPEG streams are embedded without any additional recompression or network requests.
+function makePDF(pages,w,h){
+ const chunks=[],offsets=[0],encoder=new TextEncoder();let bytes=0;
+ function add(value){const chunk=typeof value==='string'?encoder.encode(value):value;chunks.push(chunk);bytes+=chunk.size??chunk.byteLength}
+ function obj(id,body,stream){
+  offsets[id]=bytes;add(id+' 0 obj\n'+body);
+  if(stream){add('\nstream\n');add(stream);add('\nendstream')}
+  add('\nendobj\n');
+ }
+ const pw=960,ph=+(pw*h/w).toFixed(4);
+ add('%PDF-1.4\n%âãÏÓ\n');
+ obj(1,'<< /Type /Catalog /Pages 2 0 R >>');
+ obj(2,'<< /Type /Pages /Count '+pages.length+' /Kids ['+pages.map((_,i)=>(3+i*3)+' 0 R').join(' ')+'] >>');
+ pages.forEach((jpg,i)=>{
+  const id=3+3*i,commands=encoder.encode('q\n'+pw+' 0 0 '+ph+' 0 0 cm\n/Shot Do\nQ\n');
+  obj(id,'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 '+pw+' '+ph+'] /Resources << /XObject << /Shot '+(id+1)+' 0 R >> >> /Contents '+(id+2)+' 0 R >>');
+  obj(id+1,'<< /Type /XObject /Subtype /Image /Width '+w+' /Height '+h+' /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length '+jpg.size+' >>',jpg);
+  obj(id+2,'<< /Length '+commands.byteLength+' >>',commands);
+ });
+ const xref=bytes;
+ add('xref\n0 '+offsets.length+'\n0000000000 65535 f \n');
+ for(const offset of offsets.slice(1))add(String(offset).padStart(10,'0')+' 00000 n \n');
+ add('trailer\n<< /Size '+offsets.length+' /Root 1 0 R >>\nstartxref\n'+xref+'\n%%EOF\n');
+ return new Blob(chunks,{type:'application/pdf'});
+}
+function snapshot(){
+ return new Promise((resolve,reject)=>view.toBlob(img=>{
+  if(img&&img.type==='image/jpeg')resolve(img);else reject(new Error('浏览器未能生成效果图'));
+ },'image/jpeg',.96));
+}
+$('pdf').onclick=async()=>{
+ if(job||loading||!library.length||!cam)return;
+ const items=chosen.size?checkedItems():library.slice(),pages=[];
+ const prior=artwork,ratio=renderer.getPixelRatio(),frozen=cam.clone();
+ const aspect=view.width/view.height,w=Math.round(Math.min(2560,2560*aspect)),h=Math.round(w/aspect);
+ const caption=mode==='seat'?$('readout').textContent:(mode==='front'?'正立面':'自由观察');
+ showTask('export','正在生成 PDF','正在准备 '+items.length+' 页效果图',items.length);
+ $('notice').textContent='';updateActions();
+ try{
+  renderer.setPixelRatio(1);renderer.setSize(w,h,false);
+  for(const it of items){
+   if(job.cancelled)break;
+   $('taskText').textContent='第 '+(pages.length+1)+' / '+items.length+' 页　'+it.name;
+   artwork=await decodeShot(it);if(job.cancelled)break;
+   drawTexture();renderScene(frozen);
+   if(renderer.getContext().isContextLost())throw new Error('显卡上下文不可用，请刷新后重试');
+   pages.push(await snapshot());$('taskBar').value=pages.length;
+   await new Promise(r=>setTimeout(r,0));
+  }
+  if(job.cancelled){$('notice').textContent='已取消导出';return}
+  const url=URL.createObjectURL(makePDF(pages,w,h)),a=document.createElement('a');
+  a.href=url;a.download=('主屏效果图-'+caption+'-'+pages.length+'页.pdf').replace(/[\\/:*?"<>|]/g,'-');
+  document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),60000);
+  $('notice').textContent='已生成 '+pages.length+' 页 PDF，已请求浏览器下载';
+ }catch(e){$('notice').textContent='导出失败 · '+e.message}
+ finally{artwork=prior;renderer.setPixelRatio(ratio);endTask();paint()}
+};
 const bands=new Map();
 D.seats.forEach((s,i)=>{if(!bands.has(s.band))bands.set(s.band,[]);bands.get(s.band).push(i)});
 for(const b of bands.keys())$('column').add(new Option(b,b));
@@ -167,17 +334,21 @@ function readout(){
  $('offsetLabel').textContent=s.x.toFixed(2)+' m';$('distanceLabel').textContent=s.z.toFixed(2)+' m';
  $('readout').textContent=seat===null?'自定义':D.seats[seat].band+' · '+D.seats[seat].label;
 }
-function draw(quick=false){
- for(const k in groups)groups[k].visible=$(k).checked;
- camera();if(!cam)return;
- if(!quick){obstruction();drawFlat()}
+function renderScene(cameraToUse){
  for(const o of groups.stageOn.children)if(o.userData.aft)o.visible=mode!=='front';
  groups.dinner.visible=mode!=='front'&&$('dinner').checked;
  groups.beam.visible=mode!=='front'&&$('beam').checked;
  groups.sail.visible=mode!=='front'&&$('sail').checked;
- renderer.render(scene,cam);
+ renderer.render(scene,cameraToUse);
  for(const o of groups.stageOn.children)o.visible=true;
  for(const k of ['dinner','beam','sail'])groups[k].visible=$(k).checked;
+}
+function draw(quick=false){
+ if(job?.kind==='export')return;
+ for(const k in groups)groups[k].visible=$(k).checked;
+ camera();if(!cam)return;
+ if(!quick){obstruction();drawFlat()}
+ renderScene(cam);
  $('badge').textContent=mode==='seat'?($('readout').textContent+'　席位视角'):mode==='front'?'正立面 · 平行投影':'自由观察 · 拖动旋转';
  if(!quick){readout();drawMap();if(mode==='seat')$('badge').textContent=$('readout').textContent+'　席位视角';document.querySelectorAll('[data-mode]').forEach(b=>b.classList.toggle('active',b.dataset.mode===mode))}
 }
@@ -197,4 +368,4 @@ view.onpointermove=e=>{if(!drag)return;let dx=e.clientX-drag[0],dy=e.clientY-dra
  if(mode==='seat'){pan=clamp(pan-dx*.002/zoom,-1.45,1.45);tilt=clamp(tilt+dy*.002/zoom,-.7,.95)}draw(true)};
 view.onpointerup=view.onpointercancel=()=>drag=null;view.onwheel=e=>{e.preventDefault();magnify(Math.exp(-e.deltaY*.001))};
 $('save').onclick=()=>{const a=document.createElement('a');a.href=view.toDataURL('image/png');a.download='主屏-'+selected+'-'+mode+'-'+$('readout').textContent+'.png';a.click()};
-select(seat);if(D.order.length)$('shots').querySelector('button').click();else{$('typeOn').checked=true;$('artName').textContent='请导入画面';paint()};new ResizeObserver(()=>draw()).observe($('viewport'));
+select(seat);listImages();if(library.length)preview(library[0]);else{$('typeOn').checked=true;$('artName').textContent='请导入画面';paint()};new ResizeObserver(()=>draw()).observe($('viewport'));
